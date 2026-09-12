@@ -1,5 +1,8 @@
 {
   "mongodbApi": {
     "url": "http://localhost:4000"
+  },
+  "redisServiceApi": {
+    "url": "http://localhost:3005"
   }
 }
