@@ -5,43 +5,37 @@
 //
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import axios, { AxiosInstance } from 'axios';
+import Redis from 'ioredis';
 
 @Injectable()
 export class RedisApiClient {
-  private readonly http: AxiosInstance;
+  private readonly redis: Redis;
   private readonly logger = new Logger(RedisApiClient.name);
 
   constructor(private readonly config: ConfigService) {
-    const baseURL =
-      this.config.get<string>('endPoints.redisServiceApi') ||
-      process.env.REDIS_SERVICE_URL ||
-      'http://localhost:3005';
-    this.http = axios.create({ baseURL, timeout: 5000 });
-    this.logger.log(`Redis Service URL: ${baseURL}`);
+    this.redis = new Redis({ host: process.env.REDIS_HOST || '127.0.0.1', port: Number(process.env.REDIS_PORT || 6379), username: process.env.REDIS_USERNAME || undefined, password: process.env.REDIS_PASSWORD || undefined, tls: process.env.REDIS_TLS === 'true' ? {} : undefined, maxRetriesPerRequest: 2 });
+    this.redis.on('error', error => this.logger.warn(`Redis error: ${error.message}`));
   }
 
   async cacheSet(key: string, value: string, ttlSeconds?: number): Promise<void> {
-    await this.http.post('/cache/set', { key, value, ttlSeconds }).catch(this.warn('cacheSet'));
+    if (ttlSeconds) await this.redis.set(key, value, 'EX', ttlSeconds); else await this.redis.set(key, value);
   }
 
   async cacheGet(key: string): Promise<string | null> {
     try {
-      const res = await this.http.get(`/cache/get/${encodeURIComponent(key)}`);
-      return res.data?.value ?? null;
+      return await this.redis.get(key);
     } catch {
       return null;
     }
   }
 
   async cacheDel(key: string): Promise<void> {
-    await this.http.delete(`/cache/del/${encodeURIComponent(key)}`).catch(this.warn('cacheDel'));
+    await this.redis.del(key).catch(this.warn('cacheDel'));
   }
 
   async cacheExists(key: string): Promise<boolean> {
     try {
-      const res = await this.http.get(`/cache/exists/${encodeURIComponent(key)}`);
-      return res.data?.exists ?? false;
+      return (await this.redis.exists(key)) === 1;
     } catch {
       return false;
     }

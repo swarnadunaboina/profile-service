@@ -1,158 +1,39 @@
-import { Injectable, HttpException, HttpStatus } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import axios, { AxiosRequestConfig } from 'axios';
-import { UpdateProfileRequest } from '../models/update-profile.request';
-import { UpdatePreferencesRequest } from '../models/update-preferences.request';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model, Types } from 'mongoose';
 import { RedisApiClient } from '../redis/redis-api.client';
+import { User, UserDocument } from '../models/user.schema';
+
+const editable = ['firstName', 'lastName', 'email', 'phone', 'avatar', 'gender', 'dateOfBirth', 'nationality', 'maritalStatus', 'cityOfResidence', 'state', 'accountType', 'isActive'];
+const defaults = { language: 'en', timezone: 'Asia/Kolkata', theme: 'light', notifications: { email: true, sms: true, push: true }, privacy: { profileVisibility: 'private', showEmail: false, showPhone: false } };
 
 @Injectable()
 export class ProfileService {
-  private mongodbBaseURL: string;
+  constructor(@InjectModel(User.name) private readonly users: Model<UserDocument>, private readonly redis: RedisApiClient) {}
+  private filter(id: string) { return Types.ObjectId.isValid(id) && id.length === 24 ? { _id: id } : { username: id }; }
+  private clean(user: UserDocument) { const result: any = user.toObject(); delete result.password; return result; }
 
-  constructor(
-    private configService: ConfigService,
-    private redisClient: RedisApiClient,
-  ) {
-    this.mongodbBaseURL = this.configService.get<string>('endPoints.mongodbApi');
-    console.log('🔗 Profile Service → MongoDB Base URL:', this.mongodbBaseURL);
+  async getProfile(userId: string, _auth?: string) {
+    const cacheKey = `profile:${userId}`; const cached = await this.redis.cacheGet(cacheKey);
+    if (cached) return JSON.parse(cached);
+    const user = await this.users.findOne(this.filter(userId)); if (!user) throw new NotFoundException(`User '${userId}' not found`);
+    const response = { statusCode: 200, message: 'Profile fetched successfully', data: this.clean(user) };
+    this.redis.cacheSet(cacheKey, JSON.stringify(response), 300).catch(() => {}); return response;
   }
-
-  // ─── Helper: build axios config with forwarded auth ─────────────────────────
-  private buildConfig(authHeader?: string): AxiosRequestConfig {
-    return authHeader
-      ? { headers: { Authorization: authHeader } }
-      : {};
+  async updateProfile(userId: string, body: Record<string, any>, _auth?: string) { return this.update(userId, body, 'PUT'); }
+  async patchProfile(userId: string, body: Record<string, any>, _auth?: string) { return this.update(userId, body, 'PATCH'); }
+  private async update(userId: string, body: Record<string, any>, method: 'PUT' | 'PATCH') {
+    const changes = Object.fromEntries(Object.entries(body || {}).filter(([key, value]) => editable.includes(key) && value !== undefined));
+    if (!Object.keys(changes).length) throw new BadRequestException(`No updatable fields. Allowed: ${editable.join(', ')}`);
+    const current = await this.users.findOne(this.filter(userId)).lean(); if (!current) throw new NotFoundException(`User '${userId}' not found`);
+    const diff: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(changes)) if (JSON.stringify((current as any)[key]) !== JSON.stringify(value)) diff[key] = { from: (current as any)[key] ?? null, to: value };
+    const update: any = { $set: changes }; if (Object.keys(diff).length) update.$push = { profileHistory: { $each: [{ changedAt: new Date(), changedBy: userId, changes: diff }], $position: 0, $slice: 50 } };
+    const user = await this.users.findOneAndUpdate(this.filter(userId), update, { new: true, runValidators: true }); if (!user) throw new NotFoundException(`User '${userId}' not found`);
+    this.redis.cacheDel(`profile:${userId}`).catch(() => {});
+    return { statusCode: 200, message: `Profile ${method === 'PUT' ? 'updated' : 'patched'} successfully`, data: this.clean(user) };
   }
-
-  // ─── Helper: uniform error handler ─────────────────────────────────────────
-  private handleError(error: any, context: string): never {
-    const message = error?.response?.data?.message || error?.message || `${context} failed`;
-    const status  = error?.response?.status  || HttpStatus.INTERNAL_SERVER_ERROR;
-    console.error(`❌ ${context}:`, message);
-    throw new HttpException({ message, context }, status);
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // GET /profiles/:userId
-  // ─────────────────────────────────────────────────────────────────────────────
-  /**
-   * Fetches the full profile of a user from the DB layer.
-   * DB layer endpoint: GET /profile/:userId
-   */
-  async getProfile(userId: string, authHeader?: string) {
-    try {
-      // Try Redis cache first (TTL 5 min)
-      const cacheKey = `profile:${userId}`;
-      const cached = await this.redisClient.cacheGet(cacheKey);
-      if (cached) {
-        console.log(`✅ Profile cache hit for user ${userId}`);
-        return JSON.parse(cached);
-      }
-
-      const url = `${this.mongodbBaseURL}/profile/${userId}`;
-      console.log('🔍 Calling:', url);
-      const response = await axios.get(url, this.buildConfig(authHeader));
-
-      // Cache result (fire-and-forget)
-      this.redisClient.cacheSet(cacheKey, JSON.stringify(response.data), 300).catch(() => {});
-
-      return response.data;
-    } catch (error: any) {
-      this.handleError(error, 'Get Profile');
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // PUT /profiles/:userId
-  // ─────────────────────────────────────────────────────────────────────────────
-  /**
-   * Fully replaces user profile fields.
-   * DB layer endpoint: PUT /profile/:userId
-   */
-  async updateProfile(userId: string, body: UpdateProfileRequest, authHeader?: string) {
-    try {
-      const url = `${this.mongodbBaseURL}/profile/${userId}`;
-      console.log('🔍 Calling (PUT):', url, body);
-      const response = await axios.put(url, body, this.buildConfig(authHeader));
-
-      // Invalidate cache on update (fire-and-forget)
-      this.redisClient.cacheDel(`profile:${userId}`).catch(() => {});
-
-      return response.data;
-    } catch (error: any) {
-      this.handleError(error, 'Update Profile (PUT)');
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // PATCH /profiles/:userId
-  // ─────────────────────────────────────────────────────────────────────────────
-  /**
-   * Partially updates user profile fields.
-   * DB layer endpoint: PATCH /profile/:userId
-   */
-  async patchProfile(userId: string, body: Partial<UpdateProfileRequest>, authHeader?: string) {
-    try {
-      const url = `${this.mongodbBaseURL}/profile/${userId}`;
-      console.log('🔍 Calling (PATCH):', url, body);
-      const response = await axios.patch(url, body, this.buildConfig(authHeader));
-      return response.data;
-    } catch (error: any) {
-      this.handleError(error, 'Patch Profile');
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // GET /profiles/:userId/preferences
-  // ─────────────────────────────────────────────────────────────────────────────
-  /**
-   * Retrieves user preferences (theme, language, notifications, privacy).
-   * DB layer endpoint: GET /profile/:userId/preferences
-   */
-  async getPreferences(userId: string, authHeader?: string) {
-    try {
-      const url = `${this.mongodbBaseURL}/profile/${userId}/preferences`;
-      console.log('🔍 Calling:', url);
-      const response = await axios.get(url, this.buildConfig(authHeader));
-      return response.data;
-    } catch (error: any) {
-      this.handleError(error, 'Get Preferences');
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // PUT /profiles/:userId/preferences
-  // ─────────────────────────────────────────────────────────────────────────────
-  /**
-   * Updates user preferences and settings.
-   * DB layer endpoint: PUT /profile/:userId/preferences
-   */
-  async updatePreferences(userId: string, body: UpdatePreferencesRequest, authHeader?: string) {
-    try {
-      const url = `${this.mongodbBaseURL}/profile/${userId}/preferences`;
-      console.log('🔍 Calling (PUT):', url, body);
-      const response = await axios.put(url, body, this.buildConfig(authHeader));
-      return response.data;
-    } catch (error: any) {
-      this.handleError(error, 'Update Preferences');
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // GET /profiles/:userId/history
-  // ─────────────────────────────────────────────────────────────────────────────
-  /**
-   * Retrieves the profile change history / audit trail.
-   * DB layer endpoint: GET /profile/:userId/history
-   */
-  async getProfileHistory(userId: string, authHeader?: string) {
-    try {
-      const url = `${this.mongodbBaseURL}/profile/${userId}/history`;
-      console.log('🔍 Calling:', url);
-      const response = await axios.get(url, this.buildConfig(authHeader));
-      return response.data;
-    } catch (error: any) {
-      this.handleError(error, 'Get Profile History');
-    }
-  }
+  async getPreferences(userId: string, _auth?: string) { const user = await this.users.findOne(this.filter(userId)).lean(); if (!user) throw new NotFoundException(`User '${userId}' not found`); return { statusCode: 200, message: 'Preferences fetched successfully', data: { userId: (user as any)._id, username: (user as any).username, preferences: (user as any).preferences || defaults } }; }
+  async updatePreferences(userId: string, body: Record<string, any>, _auth?: string) { const user = await this.users.findOne(this.filter(userId)); if (!user) throw new NotFoundException(`User '${userId}' not found`); const current: any = user.preferences || {}; const preferences = { ...defaults, ...current, ...body, notifications: { ...defaults.notifications, ...(current.notifications || {}), ...(body.notifications || {}) }, privacy: { ...defaults.privacy, ...(current.privacy || {}), ...(body.privacy || {}) } }; user.set('preferences', preferences); await user.save(); this.redis.cacheDel(`profile:${userId}`).catch(() => {}); return { statusCode: 200, message: 'Preferences updated successfully', data: { userId: user.id, username: user.username, preferences } }; }
+  async getProfileHistory(userId: string, _auth?: string) { const user = await this.users.findOne(this.filter(userId)).lean(); if (!user) throw new NotFoundException(`User '${userId}' not found`); const history = (user as any).profileHistory || []; return { statusCode: 200, message: 'Profile history fetched successfully', data: { userId: (user as any)._id, username: (user as any).username, totalChanges: history.length, history } }; }
 }
